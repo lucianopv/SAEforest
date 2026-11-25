@@ -279,3 +279,128 @@ SAEforest_twolevel <- function(Y, X, dName, subdomain, smp_data, pop_data, MSE =
   class(result) <- c("SAEforest_nonLin", "SAEforest")
   result
 }
+
+# ---- the MSE bootstrap --------------------------------------------------------------------------------------
+
+# The bootstrap's three pools from the forest's in-sample residuals r = Y - f(x) (as ran_comp builds them):
+# domain means; subdomain deviations from the domain mean, from domains with >= 2 sampled subdomains (a lone
+# subdomain's deviation is 0 by construction); household residuals from the subdomain mean. Each is centred
+# and rescaled (scale_to): u to sqrt(s2u), v to sqrt(s2v), e to ADJsd (adjust_ErrorSD(), as the one-level
+# path). n_free = sum over those domains of (k_d - 1), the deviations' free count (they sum to zero within a
+# domain).
+tl_pools <- function(mod, smp_data, Y, dName, subdomain, ADJsd, s2u, s2v) {
+  r <- Y - predict(mod$Forest, smp_data)$predictions
+  d <- as.character(smp_data[[dName]])
+  k <- tl_key(d, smp_data[[subdomain]])
+  rd <- stats::ave(r, d)
+  rl <- stats::ave(r, k)
+  first_d <- !duplicated(d)
+  first_l <- !duplicated(k)
+  k_d <- table(d[first_l])
+  multi <- names(k_d)[k_d >= 2L]
+  dev <- (rl - rd)[first_l][d[first_l] %in% multi]
+  list(u = scale_to(rd[first_d], sqrt(s2u)), v = scale_to(dev, sqrt(s2v)), e = scale_to(r - rl, ADJsd),
+       n_free = as.integer(sum(k_d[k_d >= 2L] - 1L)))
+}
+
+# Element floor(ui * length(pool)) + 1 of a pool for each uniform ui (0 when the pool is empty). Every
+# bootstrap round draws the same uniforms and normals whatever the twin or the pools' sizes, so the twins
+# run on common random numbers.
+tl_pick <- function(pool, ui) {
+  if (length(pool)) pool[floor(ui * length(pool)) + 1L] else rep(0, length(ui))
+}
+
+# One bootstrap sample's census rows: n_l[i] rows drawn without replacement from rows_by_pair[[i]], the census
+# rows of the i-th sampled (domain, subdomain) pair. The sampled subdomains are kept, and each one's sample
+# size; one-level SAEforest's sample_select() would draw a domain's n anywhere in the domain instead.
+tl_draw_sample <- function(rows_by_pair, n_l) {
+  unlist(Map(function(r, n) r[sample.int(length(r), n)], rows_by_pair, n_l), use.names = FALSE)
+}
+
+# The two-level MSE bootstrap. Y is on the model scale. Returns the MSE data.frame (domain, then
+# select.indicator) with attribute "two_level": the pools' free count, the fallback, zero-SD flags and each
+# refit's iterations and lme4 convergence warnings.
+MSE_SAEforest_nonLin_two <- function(Y, X, dName, subdomain, threshold, smp_data, mod, ADJsd, pop_data,
+                                     B = 100, boot_effects = c("empirical", "parametric"),
+                                     smear = c("eb", "pool"), initialRandomEffects = 0,
+                                     ErrorTolerance = 0.0001, MaxIterations = 25,
+                                     transformation = c("none", "log"), select.indicator = c("Mean", "Hcr"),
+                                     cores = 1, worker.threads = 1L, dedup_by = NULL, tl_pop = NULL,
+                                     min_free_dev = 20L, ...) {
+  boot_effects <- match.arg(boot_effects)
+  smear <- match.arg(smear)
+  transformation <- match.arg(transformation)
+  comp <- tl_components(mod$EffectModel, dName, subdomain)
+  su <- sqrt(comp$s2u)
+  sv <- sqrt(comp$s2v)
+  if (is.null(tl_pop)) tl_pop <- tl_pop_index(pop_data, dName, subdomain)
+  P <- tl_pools(mod, smp_data, Y, dName, subdomain, ADJsd, comp$s2u, comp$s2v)
+  fallback <- identical(boot_effects, "empirical") && P$n_free < min_free_dev
+
+  fpop <- predict_forest_dedup(mod$Forest, pop_data, dedup_by)
+  N <- length(fpop)
+  d_idx <- match(tl_pop$pd, unique(tl_pop$pd))
+  D <- max(d_idx)
+  E <- length(tl_pop$pair_key)
+
+  # the sampled subdomains, their census rows and sample sizes
+  sk <- tl_key(smp_data[[dName]], smp_data[[subdomain]])
+  n_l <- table(sk)
+  rows_by_pair <- split(seq_len(N), tl_pop$pk)[names(n_l)]
+  short <- vapply(rows_by_pair, length, 1L) < as.integer(n_l)
+  if (any(short)) {
+    stop("two-level MSE: ", sum(short), " sampled subdomain(s) have fewer census units than sampled units.",
+         call. = FALSE)
+  }
+  dom <- pop_data[[dName]]
+  n_dom <- length(names(table(dom)))
+
+  tau_star <- vector("list", B)
+  boots <- vector("list", B)
+  for (b in seq_len(B)) {
+    uz <- stats::rnorm(D); vz <- stats::rnorm(E)
+    ui <- stats::runif(D); vi <- stats::runif(E); ei <- stats::runif(N)
+    u <- if (boot_effects == "parametric") su * uz else tl_pick(P$u, ui)
+    v <- if (boot_effects == "parametric" || fallback) sv * vz else tl_pick(P$v, vi)
+    y <- fpop + u[d_idx] + v[tl_pop$pair_of] + tl_pick(P$e, ei)
+    if (transformation == "log") {
+      y <- exp(y)
+      y[!is.finite(y)] <- NA
+    }
+    th <- get_thresh(y, threshold = threshold)
+    tau_star[[b]] <- matrix(unlist(tapply(y, dom, calc_indicat, threshold = th, custom = NULL,
+                                          select.indicator = select.indicator)),
+                            nrow = n_dom, byrow = TRUE)
+    sel <- tl_draw_sample(rows_by_pair, as.integer(n_l))
+    s <- pop_data[sel, , drop = FALSE]
+    s$y_star <- y[sel]
+    boots[[b]] <- s
+  }
+  rm(y)
+
+  dots <- force_serial_threads(cores, ..., worker.threads = worker.threads)
+  my_estim_f <- function(x) {
+    if (cores > 1L) pin_blas_threads()
+    p <- do.call(point_nonLin_two, c(list(
+      Y = x$y_star, X = x[, colnames(X), drop = FALSE], dName = dName, subdomain = subdomain,
+      threshold = threshold, smp_data = x, pop_data = pop_data, initialRandomEffects = initialRandomEffects,
+      ErrorTolerance = ErrorTolerance, MaxIterations = MaxIterations, transformation = transformation,
+      select.indicator = select.indicator, smear = smear, dedup_by = dedup_by, tl_pop = tl_pop), dots))
+    list(ind = as.matrix(p[[1]][, -1, drop = FALSE]), it = p[[2]]$IterationsUsed, conv = p[[2]]$TwoLevel$conv)
+  }
+  fits <- with_parallel_rng(cores, function(cl) {
+    pbapply::pbsapply(boots, my_estim_f, cl = cl, simplify = FALSE)
+  })
+  sq <- Map(function(f, t) (f$ind - t)^2, fits, tau_star)
+  MSE_estimates <- Reduce("+", sq) / length(sq)
+
+  out <- data.frame(labelsInValueOrder(pop_data, dName), MSE_estimates)
+  colnames(out) <- c(dName, select.indicator)
+  rownames(out) <- NULL
+  iters <- vapply(fits, function(f) as.numeric(f$it), 0)
+  attr(out, "two_level") <- list(
+    boot_effects = boot_effects, B = B, n_free_dev = P$n_free, fallback = fallback,
+    zero_sd_u = su == 0, zero_sd_v = sv == 0, iter_boot = iters, cap_boot = sum(iters >= MaxIterations),
+    conv_boot = vapply(fits, function(f) as.numeric(f$conv), 0))
+  out
+}
