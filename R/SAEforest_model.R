@@ -159,6 +159,27 @@
 #' consumes no RNG inside the adjustment, so its replicate streams (and hence
 #' MSE estimates) differ from refit ones beyond the omitted term alone; seeded
 #' runs remain exactly reproducible.
+#' @param subdomain \code{NULL} (the default: the one-level MERF, unchanged) or the name of a column of
+#' \code{smp_data} and \code{pop_data} whose units nest within \code{dName}'s (for example enumeration areas
+#' within districts). The MERF then has two random intercepts, \code{(1|dName) + (1|dName:subdomain)}, and
+#' estimates \code{"Mean"} and \code{"Hcr"} at \code{dName} (\code{meanOnly = FALSE} and
+#' \code{select.indicator} within \code{c("Mean", "Hcr")} are required). An unsampled subdomain of a sampled
+#' domain is predicted with the domain's effect alone, an unsampled domain with neither. With
+#' \code{MSE = "nonparametric"} the bootstrap regenerates both effects, keeps the sampled subdomains and draws
+#' each one's sampled units within it. Not available with \code{var.adjust}, cross-fitting, \code{MSE = "wild"},
+#' \code{smearing = FALSE}, \code{aggData}, \code{aggregate_to}, custom indicators or \code{mse_tol > 0}.
+#' \code{MERFmodel$RanEffSD} is the domain's SD and \code{MERFmodel$RanEffSD_sub} the subdomain's; the result
+#' gains \code{TwoLevel}: the variance components, EM iterations, cap hits and lme4 convergence warnings of
+#' the point fit and of every bootstrap refit, and the bootstrap's pool and fallback counts.
+#' @param boot_effects With \code{subdomain} and \code{MSE = "nonparametric"}: \code{"empirical"} (the
+#' default) draws the bootstrap's domain and subdomain effects from the forest residuals' domain means and
+#' subdomain deviations, each rescaled to its fitted SD (below 20 free subdomain deviations the subdomain
+#' effects are drawn from a normal instead, and \code{TwoLevel$fallback} says so); \code{"parametric"} draws
+#' both from normals with the fitted SDs. Both keep the empirical household residuals, rescaled to the
+#' bias-corrected SD (\code{AdjustedSD}).
+#' @param smear With \code{subdomain}: \code{"eb"} (the default) smears each census unit over the residual
+#' pool convolved with the conditional variance of its two effects given the sample (twofold empirical Bayes,
+#' Marhuenda et al. 2017); \code{"pool"} over the residual pool alone, as the one-level path does.
 #'
 #' @return An object of class \code{SAEforest} includes point estimates for disaggregated indicators
 #' as well as information on the MERF-model. Optionally corresponding MSE estimates are returned.
@@ -313,7 +334,17 @@ SAEforest_model <- function(Y,
                             n_smear_residuals = NULL,
                             dedup_by = NULL,
                             adjust_mse = "refit",
+                            subdomain = NULL,
+                            boot_effects = c("empirical", "parametric"),
+                            smear = c("eb", "pool"),
                             ...) {
+
+  # The two-level path's refusals come first, so each names the argument a user set (R/two_level.R).
+  if (!is.null(subdomain)) {
+    tl_refuse(var.adjust = var.adjust, MSE = MSE, meanOnly = meanOnly, smearing = smearing, aggData = aggData,
+              aggregate_to = aggregate_to, select.indicator = select.indicator,
+              custom_indicator = custom_indicator, mse_tol = mse_tol, dots = list(...))
+  }
 
   input_checks_model(
     Y = Y, X = X, dName = dName, smp_data = smp_data, pop_data = pop_data,
@@ -335,6 +366,20 @@ SAEforest_model <- function(Y,
   pop_data <- as.data.frame(pop_data)
 
   if (!is.null(seed)) set.seed(seed)
+
+  # The two-level MERF (R/two_level.R): only with `subdomain`; without it nothing below changes.
+  if (!is.null(subdomain)) {
+    boot_effects <- match.arg(boot_effects)
+    smear <- match.arg(smear)
+    return(SAEforest_twolevel(
+      Y = Y, X = X, dName = dName, subdomain = subdomain, smp_data = smp_data, pop_data = pop_data,
+      MSE = MSE, importance = importance, initialRandomEffects = initialRandomEffects,
+      ErrorTolerance = ErrorTolerance, MaxIterations = MaxIterations, B = B, B_adj = B_adj,
+      transformation = transformation, threshold = threshold, na.rm = na.rm,
+      select.indicator = select.indicator, out_call = out_call, cores = cores, worker.threads = worker.threads,
+      n_smear_residuals = n_smear_residuals, dedup_by = dedup_by, boot_effects = boot_effects, smear = smear,
+      ...))
+  }
 
   if (isTRUE(var.adjust) && (isTRUE(meanOnly) || isTRUE(aggData))) {
     warning("'var.adjust = TRUE' only affects non-linear indicators; it is ignored when ",
