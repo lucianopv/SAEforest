@@ -173,6 +173,16 @@ MERFranger <- function(Y, X, random, data,
   adjust_method <- match.arg(adjust_method)
   re_method <- match.arg(re_method)
 
+  # Two random-effect terms (the two-level path's (1|d) + (1|d:l)): the var.adjust and cross-fitting routes
+  # assume one term (their sdcor[1] and grouping factor), so they refuse it; RanEffSD is then read by name.
+  n_terms <- length(lme4::findbars(stats::as.formula(paste("~", random))))
+  if (n_terms > 1L && isTRUE(var.adjust)) {
+    stop("var.adjust is not available with more than one random-effect term.")
+  }
+  if (n_terms > 1L && identical(re_method, "crossfit")) {
+    stop("re_method = \"crossfit\" is not available with more than one random-effect term.")
+  }
+
   if (na.rm == TRUE) {
     comp_smp <- complete.cases(data)
     data <- data[comp_smp, ]
@@ -397,11 +407,14 @@ MERFranger <- function(Y, X, random, data,
     res_ij - mean(res_ij, na.rm = TRUE)
   }
 
+  # One term: the first (only) component, as upstream. Two: by group name, the outer group's SD as RanEffSD
+  # and the nested group's as RanEffSD_sub (lme4 lists the nested term first, so sdcor[1] would be it).
+  sd_by_group <- if (n_terms > 1L) ran_eff_sds_(lmefit)
   result <- list(
     Forest = rf,
     EffectModel = lmefit,
     RandomEffects = lme4::ranef(lmefit),
-    RanEffSD = as.data.frame(lme4::VarCorr(lmefit))$sdcor[1],
+    RanEffSD = if (n_terms > 1L) sd_by_group$outer else as.data.frame(lme4::VarCorr(lmefit))$sdcor[1],
     ErrorSD = stats::sigma(lmefit),
     VarianceCovariance = lme4::VarCorr(lmefit),
     LogLik = oldLogLik,
@@ -412,6 +425,7 @@ MERFranger <- function(Y, X, random, data,
     initialRandomEffects = initialRandomEffects,
     MaxIterations = MaxIterations
   )
+  if (n_terms > 1L) result$RanEffSD_sub <- sd_by_group$sub
 
   if (var.adjust) {
     # Unadjusted reporting fit: fit ONCE after convergence on the final forest's
@@ -432,6 +446,18 @@ MERFranger <- function(Y, X, random, data,
 
   class(result) <- "MERFranger"
   return(result)
+}
+
+# The random-intercept SDs of a two-term effect model by group name: `outer` for the group without ":" (the
+# domain), `sub` for the nested "a:b" group. Anything else (two outer groups, slopes) is refused.
+ran_eff_sds_ <- function(lmefit) {
+  vc <- as.data.frame(lme4::VarCorr(lmefit))
+  vc <- vc[vc$grp != "Residual", , drop = FALSE]
+  nested <- grepl(":", vc$grp, fixed = TRUE)
+  if (nrow(vc) != 2L || sum(nested) != 1L || any(vc$var1 != "(Intercept)") || any(!is.na(vc$var2))) {
+    stop("MERFranger: two random-effect terms must be (1|d) + (1|d:l).")
+  }
+  list(outer = vc$sdcor[!nested], sub = vc$sdcor[nested])
 }
 
 # Generic predict function for MERFranger ------------------------------------------------
